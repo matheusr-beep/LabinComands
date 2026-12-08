@@ -70,6 +70,7 @@
     <Compile Include="..\Cliente\RemoteFeatures.cs" />
     <Compile Include="..\Cliente\HardwareInventory.cs" />
     <Compile Include="..\Cliente\ClientDeployment.cs" />
+    <Compile Include="..\Cliente\ShellPrintIntegration.cs" />
     <Compile Include="..\Cliente\SafeUpdater.cs" />
     <Compile Include="..\Cliente\FirewallConfiguration.cs" />
     <Compile Include="..\Cliente\AssemblyInfo.cs" />
