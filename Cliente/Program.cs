@@ -15,7 +15,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using LabComandos;
 namespace LabCliente {
- static class Program { [STAThread] static void Main(string[] args){if(args!=null && args.Length>0 && string.Equals(args[0],"--admin-service",StringComparison.OrdinalIgnoreCase)){AdminService.Run();return;}if(args!=null && args.Length>1 && string.Equals(args[0],"--secure-desktop-capture",StringComparison.OrdinalIgnoreCase)){Environment.ExitCode=RunSecureDesktopCaptureHelper(args[1]);return;}if(args!=null && args.Length>1 && string.Equals(args[0],"--secure-desktop-input",StringComparison.OrdinalIgnoreCase)){Environment.ExitCode=RunSecureDesktopInputHelper(args[1]);return;}if(args!=null && args.Length>1 && string.Equals(args[0],"--interactive-uninstall",StringComparison.OrdinalIgnoreCase)){RunInteractiveUninstallHelper(args[1]);return;}Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);if(ClientDeployment.HandleStartup(args))return;
+ static class Program { [STAThread] static void Main(string[] args){if(args!=null && args.Length>1 && string.Equals(args[0],"--shell-print",StringComparison.OrdinalIgnoreCase)){Environment.ExitCode=ShellPrintIntegration.Run(args[1]);return;}if(args!=null && args.Length>0 && string.Equals(args[0],"--admin-service",StringComparison.OrdinalIgnoreCase)){AdminService.Run();return;}if(args!=null && args.Length>1 && string.Equals(args[0],"--secure-desktop-capture",StringComparison.OrdinalIgnoreCase)){Environment.ExitCode=RunSecureDesktopCaptureHelper(args[1]);return;}if(args!=null && args.Length>1 && string.Equals(args[0],"--secure-desktop-input",StringComparison.OrdinalIgnoreCase)){Environment.ExitCode=RunSecureDesktopInputHelper(args[1]);return;}if(args!=null && args.Length>1 && string.Equals(args[0],"--interactive-uninstall",StringComparison.OrdinalIgnoreCase)){RunInteractiveUninstallHelper(args[1]);return;}Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);if(ClientDeployment.HandleStartup(args))return;
    using(var instance=new Mutex(false,@"Local\LabComandos_Client_45980")){
     bool acquired=false;
     try{acquired=instance.WaitOne(0,false);}catch(AbandonedMutexException){acquired=true;}
@@ -305,6 +305,7 @@ namespace LabCliente {
     if(MessageBox.Show("Chave ausente ou inválida. Deseja importar um arquivo .labkey agora?","Configurar Cliente",MessageBoxButtons.YesNo)!=DialogResult.Yes || !ImportKey()){ExitThread();return;}
    }
    key=File.ReadAllText(keyPath).Trim();
+   ShellPrintIntegration.Register();
    // Aprende o endereço atual do Master por anúncio UDP autenticado.
    // O diagnóstico é gravado localmente, sem registrar a chave nem o conteúdo do anúncio.
    LogMasterDiscovery("Cliente iniciado. Versão="+ClientDeployment.VersionString+"; computador="+Environment.MachineName+".");
