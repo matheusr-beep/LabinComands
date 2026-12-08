@@ -1,0 +1,6 @@
+LabComandos Master 1.13.91.0
+LabComandos Cliente 1.13.78.0
+
+Alteração: fechamento ampliado de janelas visíveis via WM_CLOSE.
+Verificações realizadas: conferência das referências de versão, rotas do comando closeapps, proteções de processos essenciais e compatibilidade da captura de atividade com Clientes 1.13.77.0/1.13.78.0.
+Não compilado nem testado em Windows neste ambiente.

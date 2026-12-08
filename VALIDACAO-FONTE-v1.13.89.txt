@@ -1,0 +1,6 @@
+Validação estrutural da fonte v1.13.89
+- Conferido o bloco de navegação da tela de atividade.
+- Conferida a inclusão de using System.Threading no Master.
+- Conferida a espera de 1000 ms no método CaptureActivitySnapshotIfMouseMoved do Client.
+- Conferidas as versões AssemblyVersion/FileVersion: Master 1.13.89.0, Client 1.13.77.0.
+- Compilação C# e teste de execução WinForms não realizados neste ambiente.

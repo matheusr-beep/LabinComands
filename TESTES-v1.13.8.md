@@ -1,0 +1,6 @@
+﻿- [ ] Compilar Master e Cliente em Release | x86 no Visual Studio.
+- [ ] Atualizar o Cliente de teste e confirmar versão 1.13.8.
+- [ ] Executar a desinstalação do iTALC em apenas um PC e verificar o modo silencioso.
+- [ ] Consultar o inventário após a operação para confirmar que iTALC desapareceu.
+- [ ] Confirmar que programas sem QuietUninstallString e que não sejam iTALC continuam com o comportamento anterior.
+- [ ] Só depois de validar, executar o lote em todos os PCs.

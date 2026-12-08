@@ -1,0 +1,11 @@
+LabComandos Master 1.13.90.0
+
+Verificações realizadas nesta preparação:
+- A tela usa a ação hardware já existente no Cliente.
+- A lista inclui computadores cadastrados e mantém inventário salvo para PCs offline.
+- Consultas em lotes de até quatro PCs online.
+- Cache salvo no school-map.json existente.
+- Não foram alterados arquivos/protocolo do Cliente.
+
+Não compilado nem executado neste ambiente: ferramentas de build do .NET Framework indisponíveis.
+Recomendação: abrir a solução no Visual Studio, compilar Master e testar primeiro nos PCs de teste já autorizados.

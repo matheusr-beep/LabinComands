@@ -1,0 +1,1171 @@
+using System.Linq;
+using System;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Win32;
+using LabComandos;
+namespace LabCliente {
+ static class Program { [STAThread] static void Main(string[] args){if(args!=null && args.Length>0 && string.Equals(args[0],"--admin-service",StringComparison.OrdinalIgnoreCase)){AdminService.Run();return;}if(args!=null && args.Length>1 && string.Equals(args[0],"--secure-desktop-capture",StringComparison.OrdinalIgnoreCase)){Environment.ExitCode=RunSecureDesktopCaptureHelper(args[1]);return;}if(args!=null && args.Length>1 && string.Equals(args[0],"--interactive-uninstall",StringComparison.OrdinalIgnoreCase)){RunInteractiveUninstallHelper(args[1]);return;}Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);if(ClientDeployment.HandleStartup(args))return;
+   using(var instance=new Mutex(false,@"Local\LabComandos_Client_45980")){
+    bool acquired=false;
+    try{acquired=instance.WaitOne(0,false);}catch(AbandonedMutexException){acquired=true;}
+    if(!acquired)return; // Segunda instância: não mostrar erro de porta.
+    try{Application.Run(new ClientContext());}finally{instance.ReleaseMutex();}
+   }}
+  static void RunInteractiveUninstallHelper(string encodedRequest)
+  {
+   try
+   {
+    var req=Protocol.Json.Deserialize<UninstallProgramRequest>(Encoding.UTF8.GetString(Convert.FromBase64String(encodedRequest??"")));
+    if(req==null||req.Hive!="LocalMachine"||(req.View!="Registry32"&&req.View!="Registry64")||string.IsNullOrWhiteSpace(req.SubKey)||req.SubKey.Length>255||req.SubKey.Contains("\\")||req.SubKey.Contains(".."))
+     throw new InvalidOperationException("Identificação do programa inválida.");
+    string normal;
+    RegistryView view=req.View=="Registry64"?RegistryView.Registry64:RegistryView.Registry32;
+    using(var baseKey=RegistryKey.OpenBaseKey(RegistryHive.LocalMachine,view))
+    using(var uninstall=baseKey.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",false))
+    using(var app=uninstall==null?null:uninstall.OpenSubKey(req.SubKey,false))
+    {
+     if(app==null)throw new InvalidOperationException("A entrada de desinstalação não existe mais.");
+     normal=Convert.ToString(app.GetValue("UninstallString"));
+     if(!string.IsNullOrWhiteSpace(Convert.ToString(app.GetValue("QuietUninstallString"))))
+      throw new InvalidOperationException("O programa passou a possuir um método silencioso. Atualize o inventário e tente novamente.");
+    }
+    string executable,arguments;ClientContext.SplitUninstallCommand(normal,out executable,out arguments);
+    executable=Environment.ExpandEnvironmentVariables((executable??"").Trim().Trim('"'));
+    if(string.IsNullOrWhiteSpace(executable)||!File.Exists(executable))throw new InvalidOperationException("Executável do desinstalador não encontrado.");
+    string full=Path.GetFullPath(executable);
+    if(!AdminService.IsTrustedUninstallerPath(full)||AdminService.IsDangerousCommandHost(full))
+     throw new InvalidOperationException("O caminho do desinstalador não passou na validação de segurança.");
+    var psi=new ProcessStartInfo{FileName=full,Arguments=Environment.ExpandEnvironmentVariables(arguments??""),UseShellExecute=true,Verb="runas",WorkingDirectory=Path.GetDirectoryName(full),WindowStyle=ProcessWindowStyle.Normal};
+    using(Process process=Process.Start(psi))
+    {
+     if(process==null)throw new InvalidOperationException("O Windows não iniciou o desinstalador.");
+     MessageBox.Show("O desinstalador foi aberto. Conclua o assistente nesta tela. Se o Windows solicitar autorização, confirme a janela do UAC.","LabComandos — desinstalação",MessageBoxButtons.OK,MessageBoxIcon.Information);
+    }
+   }
+   catch(System.ComponentModel.Win32Exception ex)
+   {
+    string message=ex.NativeErrorCode==1223?"A solicitação de elevação foi cancelada no UAC.":"O Windows não permitiu abrir o desinstalador: "+ex.Message;
+    try{MessageBox.Show(message,"LabComandos — desinstalação",MessageBoxButtons.OK,MessageBoxIcon.Warning);}catch{}
+   }
+   catch(Exception ex){try{MessageBox.Show("Não foi possível abrir o desinstalador: "+ex.Message,"LabComandos — desinstalação",MessageBoxButtons.OK,MessageBoxIcon.Error);}catch{}}
+  }
+
+  const uint CAPTURE_DESKTOP_READOBJECTS=0x0001;
+  const int CAPTURE_UOI_NAME=2;
+  [DllImport("user32.dll",SetLastError=true)] static extern IntPtr OpenInputDesktop(uint flags,bool inherit,uint desiredAccess);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool GetUserObjectInformation(IntPtr hObj,int index,StringBuilder info,uint length,out uint needed);
+  [DllImport("user32.dll",SetLastError=true)] static extern bool CloseDesktop(IntPtr hDesktop);
+  // Executado exclusivamente pelo Serviço Administrativo como LocalSystem,
+  // em WinSta0\Winlogon. O JPEG temporário é apagado pelo serviço após a leitura.
+  static int RunSecureDesktopCaptureHelper(string outputPath)
+  {
+   try
+   {
+    if(!string.Equals(System.Security.Principal.WindowsIdentity.GetCurrent().User.Value,"S-1-5-18",StringComparison.Ordinal)) return 10;
+    string root=Path.GetFullPath(ClientDeployment.AdminRoot)+Path.DirectorySeparatorChar;
+    string full=Path.GetFullPath(outputPath??"");
+    if(!full.StartsWith(root,StringComparison.OrdinalIgnoreCase) || !Path.GetFileName(full).StartsWith("secure-capture-",StringComparison.OrdinalIgnoreCase) || !full.EndsWith(".jpg",StringComparison.OrdinalIgnoreCase)) return 11;
+    IntPtr input=IntPtr.Zero;
+    try
+    {
+     input=OpenInputDesktop(0,false,CAPTURE_DESKTOP_READOBJECTS);
+     if(input==IntPtr.Zero)return 12;
+     uint needed;var desktopName=new StringBuilder(128);
+     if(!GetUserObjectInformation(input,CAPTURE_UOI_NAME,desktopName,(uint)(desktopName.Capacity*2),out needed) || !string.Equals(desktopName.ToString(),"Winlogon",StringComparison.OrdinalIgnoreCase)) return 13;
+    }
+    finally { if(input!=IntPtr.Zero)CloseDesktop(input); }
+    Rectangle bounds=Screen.PrimaryScreen==null?Rectangle.Empty:Screen.PrimaryScreen.Bounds;
+    if(bounds.Width<=0||bounds.Height<=0)return 14;
+    int maxWidth=1600; double scale=Math.Min(1.0,(double)maxWidth/bounds.Width);
+    int width=Math.Max(1,(int)(bounds.Width*scale)),height=Math.Max(1,(int)(bounds.Height*scale));
+    using(var bitmap=new Bitmap(bounds.Width,bounds.Height))
+    {
+     using(var graphics=Graphics.FromImage(bitmap)) graphics.CopyFromScreen(bounds.Left,bounds.Top,0,0,bounds.Size,CopyPixelOperation.SourceCopy);
+     using(var resized=new Bitmap(width,height)) using(var memory=new MemoryStream())
+     {
+      using(var graphics=Graphics.FromImage(resized)) graphics.DrawImage(bitmap,0,0,width,height);
+      ImageCodecInfo jpeg=ImageCodecInfo.GetImageEncoders().FirstOrDefault(c=>c.MimeType=="image/jpeg"); if(jpeg==null)return 15;
+      using(var parameters=new EncoderParameters(1)){parameters.Param[0]=new EncoderParameter(System.Drawing.Imaging.Encoder.Quality,78L);resized.Save(memory,jpeg,parameters);}
+      Directory.CreateDirectory(Path.GetDirectoryName(full)); File.WriteAllBytes(full,memory.ToArray());
+     }
+    }
+    return 0;
+   }
+   catch { return 20; }
+  }
+ }
+ partial class ClientContext:ApplicationContext {
+  NotifyIcon tray;TcpListener server;CancellationTokenSource stop=new CancellationTokenSource();string key;ConcurrentDictionary<string,long> used=new ConcurrentDictionary<string,long>();
+  string keyPath;
+  public ClientContext(){var dir=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),"LabComandos");Directory.CreateDirectory(dir);keyPath=ClientDeployment.IsInstalledProcess && File.Exists(ClientDeployment.CommonKey)
+    ?ClientDeployment.CommonKey:Path.Combine(dir,"client-key.txt");
+   if(!File.Exists(keyPath) || File.ReadAllText(keyPath).Trim().Length<20){
+    if(MessageBox.Show("Chave ausente ou inválida. Deseja importar um arquivo .labkey agora?","Configurar Cliente",MessageBoxButtons.YesNo)!=DialogResult.Yes || !ImportKey()){ExitThread();return;}
+   }
+   key=File.ReadAllText(keyPath).Trim();
+   tray=new NotifyIcon{Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath)??SystemIcons.Application,Text="LabComandos - Cliente",Visible=true};var menu=new ContextMenuStrip();menu.Items.Add("LabComandos Cliente").Enabled=false;menu.Items.Add("Computador: "+Environment.MachineName).Enabled=false;menu.Items.Add("IP: "+GetLocalIPs()).Enabled=false;menu.Items.Add("Portas TCP: "+Protocol.Port+" / "+Protocol.AdminPort).Enabled=false;menu.Items.Add("Versão: "+ClientDeployment.VersionString).Enabled=false;menu.Items.Add(new ToolStripSeparator());if(ClientDeployment.IsInstalledProcess){menu.Items.Add("Chave gerenciada pelo administrador").Enabled=false;
+   menu.Items.Add("Diagnosticar / reparar Firewall...",null,(s,e)=>{
+    try{Process.Start(new ProcessStartInfo(Application.ExecutablePath,"--repair-firewall") {UseShellExecute=true,Verb="runas"});}
+    catch(System.ComponentModel.Win32Exception){MessageBox.Show("Reparo cancelado ou sem permissão de administrador.");}
+   });}
+   else menu.Items.Add("Importar chave...",null,(s,e)=>{if(ImportKey()){key=File.ReadAllText(keyPath).Trim();MessageBox.Show("Chave importada. Cliente pronto para receber comandos.");}});menu.Items.Add("Data e hora do Windows...",null,(s,e)=>{
+    try{Process.Start(new ProcessStartInfo("timedate.cpl"){UseShellExecute=true});}
+    catch(Exception ex){MessageBox.Show("Não foi possível abrir Data e Hora: "+ex.Message);}
+   });
+   menu.Items.Add("Sincronizar horário (Administrador)...",null,(s,e)=>{
+    if(MessageBox.Show("Solicitar sincronização com a fonte NTP configurada no Windows?\n\nÉ necessária autorização administrativa.",
+       "Sincronização de horário",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
+    try{
+     // Execução local, visível, mediada pelo UAC; não depende de comandos remotos.
+     Process.Start(new ProcessStartInfo("cmd.exe","/k net start w32time & w32tm /resync /force & w32tm /query /status")
+      {UseShellExecute=true,Verb="runas"});
+    }
+    catch(System.ComponentModel.Win32Exception){MessageBox.Show("Operação cancelada ou sem autorização administrativa.");}
+    catch(Exception ex){MessageBox.Show("Erro ao abrir ferramenta de horário: "+ex.Message);}
+   });
+   menu.Items.Add("Sair",null,(s,e)=>{stop.Cancel();try{server.Stop();}catch{}tray.Visible=false;ExitThread();});tray.ContextMenuStrip=menu;
+   if(!ClientDeployment.IsInstalledProcess)
+    try{using(var reg=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run",true)){reg.SetValue("LabComandosCliente","\""+Application.ExecutablePath+"\"");}}catch(Exception ex){MessageBox.Show("Não foi possível configurar inicialização automática: "+ex.Message);}
+   try{server=new TcpListener(IPAddress.Any,Protocol.Port);server.Start();Task.Run(()=>Listen());StartUpdateMonitor();}catch(Exception ex){MessageBox.Show("Erro ao abrir porta "+Protocol.Port+": "+ex.Message);tray.Visible=false;ExitThread();}
+  }
+  static string GetLocalIPs(){try{return string.Join(", ",System.Net.Dns.GetHostAddresses(System.Net.Dns.GetHostName()).Where(a=>a.AddressFamily==System.Net.Sockets.AddressFamily.InterNetwork).Select(a=>a.ToString()).ToArray());}catch{return "Indisponível";}}
+  bool ImportKey(){
+   using(var dlg=new OpenFileDialog{Title="Importar chave LabComandos",Filter="Chave LabComandos (*.labkey)|*.labkey",CheckFileExists=true}){
+    if(dlg.ShowDialog()!=DialogResult.OK)return false;
+    try{var content=File.ReadAllText(dlg.FileName,new UTF8Encoding(false)).Trim();
+     if(content.Length<20 || content.IndexOf('\n')>=0 || content.IndexOf('\r')>=0 || content.Length>4096){MessageBox.Show("Arquivo de chave inválido.");return false;}
+     File.WriteAllText(keyPath,Protocol.DeriveClientKey(content),new UTF8Encoding(false));return true;
+    }catch(Exception ex){MessageBox.Show("Falha ao importar: "+ex.Message);return false;}
+   }
+  }
+  async Task Listen(){while(!stop.IsCancellationRequested){try{var c=await server.AcceptTcpClientAsync();ThreadPool.QueueUserWorkItem(state=>Handle((TcpClient)state),c);}catch{if(!stop.IsCancellationRequested)await Task.Delay(1000);}}}
+  void Handle(TcpClient c)
+  {
+   using(c)
+   {
+    try
+    {
+     c.ReceiveTimeout=30000;c.SendTimeout=30000;
+     using(var stream=c.GetStream())
+     {
+      string line=Protocol.ReadFrameLine(stream,1024*1024);
+      if(line==null)return;
+      Packet p=Protocol.Json.Deserialize<Packet>(line);
+      Response result;
+      AuthenticationResult authentication=Protocol.VerifyAuthentication(p,key);
+      if(authentication==AuthenticationResult.Invalid)result=Fail("Autenticação inválida");
+      else if(authentication==AuthenticationResult.ClockSkew)
+      {
+       // Nunca devolva informação de horário a uma assinatura/HMAC inválida.
+       long clientUtc=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+       long seconds=clientUtc>=p.Timestamp?clientUtc-p.Timestamp:p.Timestamp-clientUtc;
+       result=Fail("Diferença de horário entre Master e Cliente (aprox. "+seconds+
+        " segundos). Sincronize data, hora e fuso horário dos dois PCs pelo Windows.");
+       result.ErrorCode="CLOCK_SKEW";
+       result.ClientUtcSeconds=clientUtc;
+       result.ClockDifferenceSeconds=seconds;
+      }
+      else if(!used.TryAdd(p.Nonce,p.Timestamp))result=Fail("Comando repetido");
+      else
+      {
+       foreach(var pair in used)if(pair.Value<DateTimeOffset.UtcNow.ToUnixTimeSeconds()-120)
+       {long discard;used.TryRemove(pair.Key,out discard);}
+       if(p.Action=="clientupdate")
+       {
+        c.ReceiveTimeout=120000; c.SendTimeout=120000;
+        ReceiveClientUpdate(stream,p);
+        return;
+       }
+       if(p.Action=="upload")
+       {
+        ReceiveUpload(stream,p);
+        return;
+       }
+       if(p.Action=="cmd")c.ReceiveTimeout=30000;
+       if(p.Action=="copyshare"||p.Action=="uninstallprogram")c.ReceiveTimeout=180000;
+       result=Run(p);
+      }
+      result.Computer=Environment.MachineName;
+      result.ClientVersion=ClientDeployment.VersionString;
+      Protocol.WriteResponse(stream,result);
+     }
+    }
+    catch(Exception) { /* Cliente desconectado ou transferência interrompida. */ }
+   }
+  }
+  // Consulta a conta associada à sessão de desktop deste Cliente (inclusive quando
+  // o executável foi iniciado com credenciais administrativas diferentes).
+  // Em serviços na sessão 0 não existe um usuário interativo para relatar.
+  [DllImport("wtsapi32.dll",EntryPoint="WTSQuerySessionInformationW",CharSet=CharSet.Unicode,SetLastError=true)]
+  static extern bool WtsQuerySessionInformation(IntPtr server,int sessionId,int infoClass,out IntPtr buffer,out int bytes);
+  [DllImport("wtsapi32.dll")]
+  static extern void WTSFreeMemory(IntPtr buffer);
+  static string CurrentSessionUserName()
+  {
+   try
+   {
+    using(var process=Process.GetCurrentProcess())
+    {
+     int sessionId=process.SessionId;
+     if(sessionId==0)return ""; // Serviço/Session 0: usuário de desktop desconhecido.
+     IntPtr buffer=IntPtr.Zero;int bytes=0;
+     if(WtsQuerySessionInformation(IntPtr.Zero,sessionId,5,out buffer,out bytes)) // WTSUserName = 5
+     {
+      try
+      {
+       string name=buffer!=IntPtr.Zero&&bytes>0?Marshal.PtrToStringUni(buffer):"";
+       if(!string.IsNullOrWhiteSpace(name))return name.Trim();
+      }
+      finally{if(buffer!=IntPtr.Zero)WTSFreeMemory(buffer);}
+     }
+     // Fallback para instalações do Cliente executadas na sessão do próprio usuário.
+     return (Environment.UserName??"").Trim();
+    }
+   }
+   catch{return (Environment.UserName??"").Trim();}
+  }
+  static Response Fail(string msg){return new Response{Ok=false,Message=msg};}static Response Good(string msg){return new Response{Ok=true,Message=msg};}
+  Response Run(Packet p){try{switch(p.Action){case "cmd":return ExecuteCmd(p.Argument);case "hardware":return HardwareInventory();case "installedprograms":return ListInstalledPrograms();case "uninstallprogram":return UninstallRegisteredProgram(p.Argument);case "screen":return CaptureScreen();case "remoteinput":return RemoteInput(p.Argument);case "copyshare":return CopyShare(p.Argument);case "ping":return new Response{Ok=true,Message="Conectado: "+Environment.MachineName,UserName=CurrentSessionUserName(),UpdateStatus=ClientDeployment.LastUpdateStatus(),UpdaterVersion=ClientDeployment.UpdaterVersionString};case "browserchrome":return LaunchConfiguredChrome(p.Argument,false);case "browserurl":return LaunchConfiguredChrome(p.Argument,true);case "chrome":return LaunchChrome(null);case "url":Uri uri;if(!Uri.TryCreate(p.Argument,UriKind.Absolute,out uri)||(uri.Scheme!="https"&&uri.Scheme!="http"))return Fail("URL inválida");return LaunchChrome(uri.AbsoluteUri);case "program":string app=(p.Argument??"").ToLowerInvariant();if(app!="notepad.exe"&&app!="calc.exe"&&app!="mspaint.exe"&&app!="winword.exe"&&app!="excel.exe")return Fail("Programa não permitido");return Launch(app,"");case "closeapps":return CloseUserApps();case "shutdown":Process.Start(new ProcessStartInfo("shutdown.exe","/s /t 15"){UseShellExecute=false,CreateNoWindow=true});return Good("Desligamento em 15 segundos");case "restart":Process.Start(new ProcessStartInfo("shutdown.exe","/r /t 15"){UseShellExecute=false,CreateNoWindow=true});return Good("Reinicialização em 15 segundos");default:return Fail("Comando desconhecido");}}catch(Exception ex){return Fail(ex.Message);}}
+
+  // Entrada remota limitada a mouse/teclado, somente após autenticação HMAC do protocolo.
+  [DllImport("user32.dll", SetLastError=true)] static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
+  [DllImport("user32.dll", EntryPoint="keybd_event")] static extern void keybd_event(byte vk, ushort scan, uint flags, UIntPtr extraInfo);
+  const uint MOUSEEVENTF_LEFTDOWN=0x0002, MOUSEEVENTF_LEFTUP=0x0004,
+             MOUSEEVENTF_RIGHTDOWN=0x0008, MOUSEEVENTF_RIGHTUP=0x0010,
+             MOUSEEVENTF_MIDDLEDOWN=0x0020, MOUSEEVENTF_MIDDLEUP=0x0040,
+             MOUSEEVENTF_MOVE=0x0001, MOUSEEVENTF_WHEEL=0x0800;
+  const uint KEYEVENTF_KEYUP=0x0002, KEYEVENTF_UNICODE=0x0004;
+  sealed class RemoteInputCommand { public string Type {get;set;} public int X {get;set;} public int Y {get;set;} public string Button {get;set;} public int KeyCode {get;set;} public int[] Keys {get;set;} public bool Down {get;set;} public int Delta {get;set;} public string Text {get;set;} }
+  Response RemoteInput(string json)
+  {
+   try
+   {
+    if(string.IsNullOrWhiteSpace(json)||json.Length>2048)return Fail("Comando de controle inválido.");
+    var input=Protocol.Json.Deserialize<RemoteInputCommand>(json);
+    if(input==null)return Fail("Comando de controle inválido.");
+    if(input.Type=="mouse")
+    {
+     Rectangle bounds=Screen.PrimaryScreen==null?Rectangle.Empty:Screen.PrimaryScreen.Bounds;
+     if(bounds.Width<=0||bounds.Height<=0)return Fail("Nenhuma tela disponível.");
+     int x=Math.Max(0,Math.Min(bounds.Width-1,input.X));
+     int y=Math.Max(0,Math.Min(bounds.Height-1,input.Y));
+     if(!SetCursorPos(bounds.Left+x,bounds.Top+y))return Fail("Não foi possível mover o ponteiro.");
+     string button=(input.Button??"move").ToLowerInvariant();
+     if(button=="move")return Good("Ponteiro movido.");
+     uint down=button=="right"?MOUSEEVENTF_RIGHTDOWN:button=="middle"?MOUSEEVENTF_MIDDLEDOWN:MOUSEEVENTF_LEFTDOWN;
+     uint up=button=="right"?MOUSEEVENTF_RIGHTUP:button=="middle"?MOUSEEVENTF_MIDDLEUP:MOUSEEVENTF_LEFTUP;
+     mouse_event(input.Down?down:up,0,0,0,UIntPtr.Zero);
+     return Good(input.Down?"Botão pressionado.":"Botão liberado.");
+    }
+    if(input.Type=="wheel")
+    {
+     Rectangle bounds=Screen.PrimaryScreen==null?Rectangle.Empty:Screen.PrimaryScreen.Bounds;
+     if(bounds.Width<=0||bounds.Height<=0)return Fail("Nenhuma tela disponível.");
+     int x=Math.Max(0,Math.Min(bounds.Width-1,input.X));
+     int y=Math.Max(0,Math.Min(bounds.Height-1,input.Y));
+     if(!SetCursorPos(bounds.Left+x,bounds.Top+y))return Fail("Não foi possível posicionar o ponteiro para rolagem.");
+     mouse_event(MOUSEEVENTF_WHEEL,0,0,unchecked((uint)input.Delta),UIntPtr.Zero);
+     return Good("Roda do mouse enviada.");
+    }
+    if(input.Type=="key")
+    {
+     if(input.KeyCode<1||input.KeyCode>255)return Fail("Tecla inválida.");
+     keybd_event((byte)input.KeyCode,0,input.Down?0:KEYEVENTF_KEYUP,UIntPtr.Zero);
+     return Good("Tecla enviada.");
+    }
+    if(input.Type=="combo")
+    {
+     int[] keys=input.Keys??new int[0];
+     if(keys.Length<1||keys.Length>6||keys.Any(k=>k<1||k>255))return Fail("Atalho inválido.");
+     foreach(int k in keys)keybd_event((byte)k,0,0,UIntPtr.Zero);
+     for(int i=keys.Length-1;i>=0;i--)keybd_event((byte)keys[i],0,KEYEVENTF_KEYUP,UIntPtr.Zero);
+     return Good("Atalho enviado.");
+    }
+    if(input.Type=="text")
+    {
+     string value=input.Text??"";
+     if(value.Length>200)return Fail("Texto muito longo (máximo 200 caracteres por envio).");
+     foreach(char ch in value)
+     {
+      keybd_event(0,(ushort)ch,KEYEVENTF_UNICODE,UIntPtr.Zero);
+      keybd_event(0,(ushort)ch,KEYEVENTF_UNICODE|KEYEVENTF_KEYUP,UIntPtr.Zero);
+     }
+     return Good("Texto enviado.");
+    }
+    return Fail("Tipo de entrada não permitido.");
+   }
+   catch(Exception ex){return Fail("Falha no controle remoto: "+ex.Message);}
+  }
+
+  const uint DESKTOP_READOBJECTS=0x0001;
+  const int UOI_NAME=2;
+  [DllImport("user32.dll",SetLastError=true)] static extern IntPtr OpenInputDesktop(uint flags,bool inherit,uint desiredAccess);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool GetUserObjectInformation(IntPtr hObj,int index,StringBuilder info,uint length,out uint needed);
+  [DllImport("user32.dll",SetLastError=true)] static extern bool CloseDesktop(IntPtr hDesktop);
+
+  // Identifica o desktop de entrada sem tentar contornar ACLs ou trocar a estação segura.
+  // A detecção é apenas diagnóstica; a captura normal continua no desktop da sessão do Cliente.
+  static Tuple<string,string,bool> DetectInputDesktop()
+  {
+   IntPtr desktop=IntPtr.Zero;
+   try
+   {
+    desktop=OpenInputDesktop(0,false,DESKTOP_READOBJECTS);
+    if(desktop==IntPtr.Zero)return Tuple.Create("Indisponível","Não foi possível consultar o desktop de entrada (acesso negado ou desktop em transição).",false);
+    uint needed;var name=new StringBuilder(256);
+    if(!GetUserObjectInformation(desktop,UOI_NAME,name,(uint)(name.Capacity*2),out needed))
+     return Tuple.Create("Desconhecido","O Windows não forneceu o nome do desktop de entrada.",false);
+    string value=name.ToString();
+    if(string.Equals(value,"Winlogon",StringComparison.OrdinalIgnoreCase))
+     return Tuple.Create(value,"Área de Trabalho Segura detectada (UAC/tela de logon); solicitando captura privilegiada ao serviço.",true);
+    if(string.Equals(value,"Default",StringComparison.OrdinalIgnoreCase))
+     return Tuple.Create(value,"Área de trabalho normal.",false);
+    return Tuple.Create(value,"Desktop de entrada: "+value,false);
+   }
+   catch(Exception ex){return Tuple.Create("Indisponível","Falha ao consultar desktop: "+ex.Message,false);}
+   finally{if(desktop!=IntPtr.Zero)CloseDesktop(desktop);}
+  }
+
+  Response CaptureScreen()
+  {
+   var desktop=DetectInputDesktop();
+   // Quando o processo comum não consegue consultar o desktop de entrada, pede
+   // ao Serviço Administrativo uma captura pontual; o auxiliar só retorna imagem
+   // depois de confirmar que o desktop ativo é Winlogon.
+   if(desktop.Item3 || string.Equals(desktop.Item1,"Indisponível",StringComparison.OrdinalIgnoreCase))
+   {
+    string secureDiagnostic="O Serviço Administrativo não respondeu.";
+    try
+    {
+     Response secure=Protocol.SendAdmin("127.0.0.1",Protocol.MakeUsingClientKey("securecapture","",key));
+     if(secure!=null && secure.Ok && !string.IsNullOrEmpty(secure.ScreenImageBase64)) return secure;
+     if(secure!=null && !string.IsNullOrWhiteSpace(secure.Message)) secureDiagnostic=secure.Message;
+    }
+    catch(Exception ex) { secureDiagnostic=ex.Message; }
+    if(string.Equals(desktop.Item1,"Indisponível",StringComparison.OrdinalIgnoreCase))
+     return new Response{Ok=false,Message="Possível UAC / desktop seguro — captura privilegiada indisponível.",Computer=Environment.MachineName,
+      DesktopName="Indisponível",DesktopStatus="Captura SYSTEM: "+secureDiagnostic,SecureDesktopDetected=true};
+   }
+   try
+   {
+    // Captura somente a tela principal da sessão interativa em que o Cliente está executando.
+    Rectangle bounds=Screen.PrimaryScreen==null?Rectangle.Empty:Screen.PrimaryScreen.Bounds;
+    if(bounds.Width<=0||bounds.Height<=0)return new Response{Ok=false,Message="Nenhuma tela disponível nesta sessão.",DesktopName=desktop.Item1,DesktopStatus=desktop.Item2,SecureDesktopDetected=desktop.Item3,Computer=Environment.MachineName};
+    int maxWidth=1600;
+    double scale=Math.Min(1.0,(double)maxWidth/bounds.Width);
+    int width=Math.Max(1,(int)(bounds.Width*scale));
+    int height=Math.Max(1,(int)(bounds.Height*scale));
+    using(var original=new Bitmap(bounds.Width,bounds.Height))
+    {
+     using(var graphics=Graphics.FromImage(original))
+      graphics.CopyFromScreen(bounds.Left,bounds.Top,0,0,bounds.Size,CopyPixelOperation.SourceCopy);
+     using(var resized=new Bitmap(width,height))
+     {
+      using(var graphics=Graphics.FromImage(resized))
+      {
+       graphics.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+       graphics.DrawImage(original,0,0,width,height);
+      }
+      using(var memory=new MemoryStream())
+      {
+       ImageCodecInfo jpeg=ImageCodecInfo.GetImageEncoders().FirstOrDefault(c=>c.MimeType=="image/jpeg");
+       if(jpeg==null)return new Response{Ok=false,Message="Codificador JPEG não disponível.",DesktopName=desktop.Item1,DesktopStatus=desktop.Item2,SecureDesktopDetected=desktop.Item3,Computer=Environment.MachineName};
+       using(var parameters=new EncoderParameters(1))
+       {
+        parameters.Param[0]=new EncoderParameter(System.Drawing.Imaging.Encoder.Quality,85L);
+        resized.Save(memory,jpeg,parameters);
+       }
+       return new Response{Ok=true,Message=desktop.Item2,Computer=Environment.MachineName,
+        ScreenImageBase64=Convert.ToBase64String(memory.ToArray()),ScreenWidth=bounds.Width,ScreenHeight=bounds.Height,
+        DesktopName=desktop.Item1,DesktopStatus=desktop.Item2,SecureDesktopDetected=desktop.Item3};
+      }
+     }
+    }
+   }
+   catch(Exception ex){return new Response{Ok=false,Message="Não foi possível capturar a tela: "+ex.Message,DesktopName=desktop.Item1,DesktopStatus=desktop.Item2,SecureDesktopDetected=desktop.Item3};}
+  }
+
+  const string UninstallRegistryPath=@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+  Response ListInstalledPrograms()
+  {
+   var items=new System.Collections.Generic.List<InstalledProgram>();
+   foreach(var hive in new[]{RegistryHive.LocalMachine,RegistryHive.CurrentUser})
+   foreach(var view in new[]{RegistryView.Registry64,RegistryView.Registry32})
+   {
+    try
+    {
+     using(var baseKey=RegistryKey.OpenBaseKey(hive,view))
+     using(var uninstall=baseKey.OpenSubKey(UninstallRegistryPath,false))
+     {
+      if(uninstall==null)continue;
+      foreach(string subKeyName in uninstall.GetSubKeyNames())
+      {
+       try
+       {
+        using(var app=uninstall.OpenSubKey(subKeyName,false))
+        {
+         if(app==null)continue;
+         string name=Convert.ToString(app.GetValue("DisplayName"));
+         string uninstallString=Convert.ToString(app.GetValue("UninstallString"));
+         string quiet=Convert.ToString(app.GetValue("QuietUninstallString"));
+         if(string.IsNullOrWhiteSpace(name)||string.IsNullOrWhiteSpace(uninstallString))continue;
+         items.Add(new InstalledProgram{
+          DisplayName=name.Trim(),Version=(Convert.ToString(app.GetValue("DisplayVersion"))??"").Trim(),
+          Publisher=(Convert.ToString(app.GetValue("Publisher"))??"").Trim(),
+          Hive=hive==RegistryHive.LocalMachine?"LocalMachine":"CurrentUser",
+          View=view==RegistryView.Registry64?"Registry64":"Registry32",SubKey=subKeyName,
+          QuietAvailable=!string.IsNullOrWhiteSpace(quiet)});
+         if(items.Count>=1200)break;
+        }
+       }catch{}
+       if(items.Count>=1200)break;
+      }
+     }
+    }
+    catch(ArgumentException){} // Registry64 não existe em Windows de 32 bits.
+    catch(System.Security.SecurityException){}
+    catch(UnauthorizedAccessException){}
+    if(items.Count>=1200)break;
+   }
+   items=items.OrderBy(x=>x.DisplayName,StringComparer.CurrentCultureIgnoreCase).ToList();
+   return new Response{Ok=true,Message="Inventário coletado: "+items.Count+" entrada(s).",Data=Protocol.Json.Serialize(items)};
+  }
+  Response UninstallRegisteredProgram(string json)
+  {
+   try
+   {
+    if(string.IsNullOrWhiteSpace(json)||json.Length>4096)return Fail("Solicitação de desinstalação inválida.");
+    var request=Protocol.Json.Deserialize<UninstallProgramRequest>(json);
+    if(request==null||string.IsNullOrWhiteSpace(request.Hive)||string.IsNullOrWhiteSpace(request.View)||string.IsNullOrWhiteSpace(request.SubKey))return Fail("Identificação do programa incompleta.");
+    if(request.Hive!="LocalMachine"&&request.Hive!="CurrentUser")return Fail("Origem do registro inválida.");
+    if(request.View!="Registry32"&&request.View!="Registry64")return Fail("Visão do registro inválida.");
+    if(request.SubKey.Length>255||request.SubKey.Contains("\\")||request.SubKey.Contains("/")||request.SubKey.Contains(".."))return Fail("Chave de desinstalação inválida.");
+    RegistryHive hive=request.Hive=="LocalMachine"?RegistryHive.LocalMachine:RegistryHive.CurrentUser;
+    RegistryView view=request.View=="Registry64"?RegistryView.Registry64:RegistryView.Registry32;
+    string normal=null,quiet=null,name=null;
+    using(var baseKey=RegistryKey.OpenBaseKey(hive,view))
+    using(var uninstall=baseKey.OpenSubKey(UninstallRegistryPath,false))
+    using(var app=uninstall==null?null:uninstall.OpenSubKey(request.SubKey,false))
+    {
+     if(app==null)return Fail("O programa não está mais registrado neste computador.");
+     name=Convert.ToString(app.GetValue("DisplayName"));
+     normal=Convert.ToString(app.GetValue("UninstallString"));
+     quiet=Convert.ToString(app.GetValue("QuietUninstallString"));
+    }
+    bool hasQuietCommand=!string.IsNullOrWhiteSpace(quiet);
+    string command=hasQuietCommand?quiet:normal;
+    if(string.IsNullOrWhiteSpace(command))return Fail("O registro não contém um comando de desinstalação.");
+    string executable,args;ClientContext.SplitUninstallCommand(command,out executable,out args);
+    if(string.IsNullOrWhiteSpace(executable))return Fail("Não foi possível interpretar o desinstalador registrado.");
+    // Estratégias silenciosas genéricas e conservadoras: MSI, Inno Setup e comando silencioso
+    // explicitamente registrado pelo fabricante. Não injeta /S indiscriminadamente em qualquer EXE.
+    bool isQuiet=hasQuietCommand;
+    string strategy=hasQuietCommand?"QuietUninstallString do fabricante":"";
+    if(!hasQuietCommand && TryBuildSilentUninstall(executable,ref args,out strategy))isQuiet=true;
+    var psi=new ProcessStartInfo{FileName=Environment.ExpandEnvironmentVariables(executable),Arguments=Environment.ExpandEnvironmentVariables(args??""),UseShellExecute=true,WorkingDirectory=Environment.GetFolderPath(Environment.SpecialFolder.System),WindowStyle=ProcessWindowStyle.Normal};
+    Process process=Process.Start(psi);
+    if(process==null)return Fail("O Windows não iniciou o desinstalador.");
+    int pid=process.Id;
+    if(!isQuiet)
+    {
+     process.Dispose();
+     return Good("Desinstalador original aberto para "+(name??"programa")+" (PID "+pid+"). Conclua o assistente no computador remoto; esta mensagem confirma apenas a abertura, não a remoção.");
+    }
+    if(isQuiet)
+    {
+     bool exited=false;try{exited=process.WaitForExit(120000);}catch{}
+     if(exited)
+     {
+      int code=process.ExitCode;process.Dispose();
+      if(code==0)return Good("Desinstalação silenciosa concluída pelo método "+strategy+": "+name+" (código 0).");
+      if(code==3010||code==1641)return Good("Desinstalador terminou; reinicialização necessária para concluir: "+name+" (código "+code+"). Método: "+strategy+".");
+      return Fail("Desinstalador terminou com código "+code+": "+name+". Método: "+strategy+". Consulte o log do fabricante.");
+     }
+     process.Dispose();return Good("Desinstalador silencioso iniciado pelo método "+strategy+", mas excedeu 120 s de espera. Programa: "+name+" (PID "+pid+"). Verifique o estado no PC.");
+    }
+    return Fail("Não foi possível determinar o resultado da desinstalação de "+(name??"programa")+".");
+   }
+   catch(System.ComponentModel.Win32Exception ex){return Fail("Windows não permitiu iniciar o desinstalador. Pode ser necessária autorização administrativa/UAC: "+ex.Message);}
+   catch(Exception ex){return Fail("Falha ao desinstalar: "+ex.Message);}
+   // Retorno de segurança explícito fora do try/catch para compiladores C# antigos.
+   return Fail("A desinstalação terminou sem produzir um resultado.");
+  }
+  static bool TryBuildSilentUninstall(string executable,ref string arguments,out string strategy)
+  {
+   strategy="";
+   string exe=Path.GetFileNameWithoutExtension(Environment.ExpandEnvironmentVariables(executable??""));
+   string lower=(arguments??"").ToLowerInvariant();
+   // Windows Installer: converte /I ou /i em remoção /x e usa modo quieto.
+   if(string.Equals(exe,"msiexec",StringComparison.OrdinalIgnoreCase))
+   {
+    string a=arguments??"";
+    a=System.Text.RegularExpressions.Regex.Replace(a,@"(?i)(^|\s)/(i|package)(?=\s|\{|[0-9a-f])",m=>m.Groups[1].Value+"/x");
+    if(!HasSwitch(a,"/x")&&!HasSwitch(a,"/uninstall"))return false;
+    if(!HasSwitch(a,"/qn")&&!HasSwitch(a,"/quiet")&&!HasSwitch(a,"/q"))a+=" /qn";
+    if(!HasSwitch(a,"/norestart"))a+=" /norestart";
+    arguments=a.Trim();strategy="Windows Installer (MSI /qn)";return true;
+   }
+   // Inno Setup usa normalmente unins*.exe e documenta /VERYSILENT.
+   if(exe.StartsWith("unins",StringComparison.OrdinalIgnoreCase))
+   {
+    if(!HasSwitch(arguments,"/VERYSILENT"))arguments=(arguments+" /VERYSILENT").Trim();
+    if(!HasSwitch(arguments,"/SUPPRESSMSGBOXES"))arguments+=" /SUPPRESSMSGBOXES";
+    if(!HasSwitch(arguments,"/NORESTART"))arguments+=" /NORESTART";
+    if(!HasSwitch(arguments,"/SP-"))arguments+=" /SP-";
+    strategy="Inno Setup (/VERYSILENT)";return true;
+   }
+   return false;
+  }
+  static bool HasSwitch(string arguments,string value)
+  {
+   if(string.IsNullOrWhiteSpace(arguments))return false;
+   return arguments.Split(new[]{' ','\t'},StringSplitOptions.RemoveEmptyEntries).Any(x=>string.Equals(x,value,StringComparison.OrdinalIgnoreCase));
+  }
+  internal static void SplitUninstallCommand(string command,out string executable,out string arguments)
+  {
+   executable="";arguments="";command=(command??"").Trim();if(command.Length==0)return;
+   if(command[0]=='"')
+   {
+    int end=command.IndexOf('"',1);if(end<0)return;
+    executable=command.Substring(1,end-1).Trim();arguments=command.Substring(end+1).Trim();return;
+   }
+   int exeEnd=command.IndexOf(".exe",StringComparison.OrdinalIgnoreCase);
+   if(exeEnd>=0){exeEnd+=4;executable=command.Substring(0,exeEnd).Trim().Trim('"');arguments=command.Substring(exeEnd).Trim();return;}
+   int space=command.IndexOf(' ');if(space<0)executable=command;else{executable=command.Substring(0,space).Trim().Trim('"');arguments=command.Substring(space+1).Trim();}
+  }
+  Response CloseUserApps(){
+   // Fechamento gracioso de aplicativos comuns, sem encerrar processos de sistema ou o próprio Cliente.
+   var allowed=new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase){"chrome","msedge","firefox","notepad","calc","mspaint","winword","excel","powerpnt","wordpad","acrord32","Acrobat","soffice","soffice.bin"};
+   int requested=0,failed=0;
+   foreach(var proc in Process.GetProcesses()){
+    try{if(!allowed.Contains(proc.ProcessName)||proc.Id==Process.GetCurrentProcess().Id||proc.MainWindowHandle==IntPtr.Zero)continue;
+     if(proc.CloseMainWindow())requested++;else failed++;
+    }catch{failed++;}finally{proc.Dispose();}
+   }
+   return Good("Solicitado fechamento de "+requested+" janela(s) de aplicativos; "+failed+" falha(s). Aplicativos podem pedir para salvar documentos.");
+  }
+  Response LaunchConfiguredChrome(string json,bool requireUrl){
+   try{
+    var opt=Protocol.Json.Deserialize<BrowserRequest>(json??"");if(opt==null)return Fail("Opções do navegador inválidas.");
+    string target=opt.Url??"";Uri uri;
+    if(requireUrl){if(!Uri.TryCreate(target,UriKind.Absolute,out uri)||(uri.Scheme!="http"&&uri.Scheme!="https"))return Fail("URL inválida (use http ou https).");target=uri.AbsoluteUri;}
+    else target="";
+    string path=FindChrome();if(path==null)return Fail("Google Chrome não encontrado.");
+    var args=new System.Collections.Generic.List<string>();
+    if(opt.Incognito)args.Add("--incognito");
+    if(opt.NewWindow)args.Add("--new-window");
+    if(opt.Maximized)args.Add("--start-maximized");
+    if(opt.SeparateProfile){string profile=Path.Combine(Path.GetTempPath(),"ChromeTempProfile");args.Add("--no-first-run");args.Add("--no-default-browser-check");args.Add("--user-data-dir=\""+profile.Replace("\"","")+"\"");}
+    if(requireUrl)args.Add("\""+target.Replace("\"","")+"\"");
+    Process.Start(new ProcessStartInfo(path,string.Join(" ",args.ToArray())){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(path)});
+    return Good(requireUrl?"Site solicitado: "+target:"Chrome solicitado com opções do Master.");
+   }catch(Exception ex){return Fail("Falha ao abrir Chrome: "+ex.Message);}
+  }
+  Response LaunchChrome(string url){
+   try{
+    // O Cliente roda na sessão interativa do usuário (HKCU\Run).
+    // Perfil dedicado evita o seletor de perfis do Chrome habitual.
+    string chrome=FindChrome();
+    if(chrome==null)return Fail("Google Chrome não encontrado neste computador.");
+    string profile=Path.Combine(Path.GetTempPath(),"ChromeTempProfile");
+    string args="--incognito --new-window --start-maximized --no-first-run --no-default-browser-check --user-data-dir=\""+profile+"\"";
+    if(!string.IsNullOrEmpty(url))args+=" \""+url.Replace("\"","")+"\"";
+    Process.Start(new ProcessStartInfo(chrome,args){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(chrome)});
+    return Good(string.IsNullOrEmpty(url)?"Chrome anônimo solicitado.":"Site solicitado: "+url);
+   }catch(Exception ex){return Fail("Falha ao abrir Chrome: "+ex.Message);}
+  }
+  static string FindChrome(){
+   // A versão x86 do Cliente pode enxergar ProgramFiles como Program Files (x86).
+   // ProgramW6432 aponta para a pasta real de aplicativos 64 bits.
+   var paths=new System.Collections.Generic.List<string>();
+   string drive=Environment.GetEnvironmentVariable("SystemDrive")??"C:";
+   string native64=Environment.GetEnvironmentVariable("ProgramW6432");
+   if(!string.IsNullOrWhiteSpace(native64))paths.Add(Path.Combine(native64,@"Google\Chrome\Application\chrome.exe"));
+   paths.Add(Path.Combine(drive+@"\Program Files",@"Google\Chrome\Application\chrome.exe"));
+   paths.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),@"Google\Chrome\Application\chrome.exe"));
+   paths.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),@"Google\Chrome\Application\chrome.exe"));
+   paths.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"Google\Chrome\Application\chrome.exe"));
+   // Registro de instalação: localização efetiva do executável.
+   try{
+    foreach(var hive in new[]{Registry.CurrentUser,Registry.LocalMachine}){
+     foreach(var keyName in new[]{@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",@"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe"}){
+      using(var key=hive.OpenSubKey(keyName)){
+       var path=key==null?null:key.GetValue(null) as string;
+       if(!string.IsNullOrWhiteSpace(path))paths.Add(path.Trim().Trim('"'));
+      }
+     }
+    }
+   }catch(System.Security.SecurityException){}catch(UnauthorizedAccessException){}
+   foreach(string path in paths)if(!string.IsNullOrWhiteSpace(path)&&File.Exists(path))return path;
+   return null;
+  }
+  Response Launch(string file,string args){try{Process.Start(new ProcessStartInfo(file,args){UseShellExecute=true});return Good("Solicitação enviada: "+file);}catch(Exception ex){return Fail("Falha ao abrir "+file+": "+ex.Message);}}
+ }
+}
+﻿using System.Linq;
+using System;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Win32;
+using LabComandos;
+namespace LabCliente {
+ static class Program { [STAThread] static void Main(string[] args){if(args!=null && args.Length>0 && string.Equals(args[0],"--admin-service",StringComparison.OrdinalIgnoreCase)){AdminService.Run();return;}if(args!=null && args.Length>1 && string.Equals(args[0],"--interactive-uninstall",StringComparison.OrdinalIgnoreCase)){RunInteractiveUninstallHelper(args[1]);return;}Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);if(ClientDeployment.HandleStartup(args))return;
+   using(var instance=new Mutex(false,@"Local\LabComandos_Client_45980")){
+    bool acquired=false;
+    try{acquired=instance.WaitOne(0,false);}catch(AbandonedMutexException){acquired=true;}
+    if(!acquired)return; // Segunda instância: não mostrar erro de porta.
+    try{Application.Run(new ClientContext());}finally{instance.ReleaseMutex();}
+   }}
+  static void RunInteractiveUninstallHelper(string encodedRequest)
+  {
+   try
+   {
+    var req=Protocol.Json.Deserialize<UninstallProgramRequest>(Encoding.UTF8.GetString(Convert.FromBase64String(encodedRequest??"")));
+    if(req==null||req.Hive!="LocalMachine"||(req.View!="Registry32"&&req.View!="Registry64")||string.IsNullOrWhiteSpace(req.SubKey)||req.SubKey.Length>255||req.SubKey.Contains("\\")||req.SubKey.Contains(".."))
+     throw new InvalidOperationException("Identificação do programa inválida.");
+    string normal;
+    RegistryView view=req.View=="Registry64"?RegistryView.Registry64:RegistryView.Registry32;
+    using(var baseKey=RegistryKey.OpenBaseKey(RegistryHive.LocalMachine,view))
+    using(var uninstall=baseKey.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",false))
+    using(var app=uninstall==null?null:uninstall.OpenSubKey(req.SubKey,false))
+    {
+     if(app==null)throw new InvalidOperationException("A entrada de desinstalação não existe mais.");
+     normal=Convert.ToString(app.GetValue("UninstallString"));
+     if(!string.IsNullOrWhiteSpace(Convert.ToString(app.GetValue("QuietUninstallString"))))
+      throw new InvalidOperationException("O programa passou a possuir um método silencioso. Atualize o inventário e tente novamente.");
+    }
+    string executable,arguments;ClientContext.SplitUninstallCommand(normal,out executable,out arguments);
+    executable=Environment.ExpandEnvironmentVariables((executable??"").Trim().Trim('"'));
+    if(string.IsNullOrWhiteSpace(executable)||!File.Exists(executable))throw new InvalidOperationException("Executável do desinstalador não encontrado.");
+    string full=Path.GetFullPath(executable);
+    if(!AdminService.IsTrustedUninstallerPath(full)||AdminService.IsDangerousCommandHost(full))
+     throw new InvalidOperationException("O caminho do desinstalador não passou na validação de segurança.");
+    var psi=new ProcessStartInfo{FileName=full,Arguments=Environment.ExpandEnvironmentVariables(arguments??""),UseShellExecute=true,Verb="runas",WorkingDirectory=Path.GetDirectoryName(full),WindowStyle=ProcessWindowStyle.Normal};
+    using(Process process=Process.Start(psi))
+    {
+     if(process==null)throw new InvalidOperationException("O Windows não iniciou o desinstalador.");
+     MessageBox.Show("O desinstalador foi aberto. Conclua o assistente nesta tela. Se o Windows solicitar autorização, confirme a janela do UAC.","LabComandos — desinstalação",MessageBoxButtons.OK,MessageBoxIcon.Information);
+    }
+   }
+   catch(System.ComponentModel.Win32Exception ex)
+   {
+    string message=ex.NativeErrorCode==1223?"A solicitação de elevação foi cancelada no UAC.":"O Windows não permitiu abrir o desinstalador: "+ex.Message;
+    try{MessageBox.Show(message,"LabComandos — desinstalação",MessageBoxButtons.OK,MessageBoxIcon.Warning);}catch{}
+   }
+   catch(Exception ex){try{MessageBox.Show("Não foi possível abrir o desinstalador: "+ex.Message,"LabComandos — desinstalação",MessageBoxButtons.OK,MessageBoxIcon.Error);}catch{}}
+  }
+ }
+ partial class ClientContext:ApplicationContext {
+  NotifyIcon tray;TcpListener server;CancellationTokenSource stop=new CancellationTokenSource();string key;ConcurrentDictionary<string,long> used=new ConcurrentDictionary<string,long>();
+  string keyPath;
+  public ClientContext(){var dir=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),"LabComandos");Directory.CreateDirectory(dir);keyPath=ClientDeployment.IsInstalledProcess && File.Exists(ClientDeployment.CommonKey)
+    ?ClientDeployment.CommonKey:Path.Combine(dir,"client-key.txt");
+   if(!File.Exists(keyPath) || File.ReadAllText(keyPath).Trim().Length<20){
+    if(MessageBox.Show("Chave ausente ou inválida. Deseja importar um arquivo .labkey agora?","Configurar Cliente",MessageBoxButtons.YesNo)!=DialogResult.Yes || !ImportKey()){ExitThread();return;}
+   }
+   key=File.ReadAllText(keyPath).Trim();
+   tray=new NotifyIcon{Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath)??SystemIcons.Application,Text="LabComandos - Cliente",Visible=true};var menu=new ContextMenuStrip();menu.Items.Add("LabComandos Cliente").Enabled=false;menu.Items.Add("Computador: "+Environment.MachineName).Enabled=false;menu.Items.Add("IP: "+GetLocalIPs()).Enabled=false;menu.Items.Add("Portas TCP: "+Protocol.Port+" / "+Protocol.AdminPort).Enabled=false;menu.Items.Add("Versão: "+ClientDeployment.VersionString).Enabled=false;menu.Items.Add(new ToolStripSeparator());if(ClientDeployment.IsInstalledProcess){menu.Items.Add("Chave gerenciada pelo administrador").Enabled=false;
+   menu.Items.Add("Diagnosticar / reparar Firewall...",null,(s,e)=>{
+    try{Process.Start(new ProcessStartInfo(Application.ExecutablePath,"--repair-firewall") {UseShellExecute=true,Verb="runas"});}
+    catch(System.ComponentModel.Win32Exception){MessageBox.Show("Reparo cancelado ou sem permissão de administrador.");}
+   });}
+   else menu.Items.Add("Importar chave...",null,(s,e)=>{if(ImportKey()){key=File.ReadAllText(keyPath).Trim();MessageBox.Show("Chave importada. Cliente pronto para receber comandos.");}});menu.Items.Add("Data e hora do Windows...",null,(s,e)=>{
+    try{Process.Start(new ProcessStartInfo("timedate.cpl"){UseShellExecute=true});}
+    catch(Exception ex){MessageBox.Show("Não foi possível abrir Data e Hora: "+ex.Message);}
+   });
+   menu.Items.Add("Sincronizar horário (Administrador)...",null,(s,e)=>{
+    if(MessageBox.Show("Solicitar sincronização com a fonte NTP configurada no Windows?\n\nÉ necessária autorização administrativa.",
+       "Sincronização de horário",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
+    try{
+     // Execução local, visível, mediada pelo UAC; não depende de comandos remotos.
+     Process.Start(new ProcessStartInfo("cmd.exe","/k net start w32time & w32tm /resync /force & w32tm /query /status")
+      {UseShellExecute=true,Verb="runas"});
+    }
+    catch(System.ComponentModel.Win32Exception){MessageBox.Show("Operação cancelada ou sem autorização administrativa.");}
+    catch(Exception ex){MessageBox.Show("Erro ao abrir ferramenta de horário: "+ex.Message);}
+   });
+   menu.Items.Add("Sair",null,(s,e)=>{stop.Cancel();try{server.Stop();}catch{}tray.Visible=false;ExitThread();});tray.ContextMenuStrip=menu;
+   if(!ClientDeployment.IsInstalledProcess)
+    try{using(var reg=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run",true)){reg.SetValue("LabComandosCliente","\""+Application.ExecutablePath+"\"");}}catch(Exception ex){MessageBox.Show("Não foi possível configurar inicialização automática: "+ex.Message);}
+   try{server=new TcpListener(IPAddress.Any,Protocol.Port);server.Start();Task.Run(()=>Listen());StartUpdateMonitor();}catch(Exception ex){MessageBox.Show("Erro ao abrir porta "+Protocol.Port+": "+ex.Message);tray.Visible=false;ExitThread();}
+  }
+  static string GetLocalIPs(){try{return string.Join(", ",System.Net.Dns.GetHostAddresses(System.Net.Dns.GetHostName()).Where(a=>a.AddressFamily==System.Net.Sockets.AddressFamily.InterNetwork).Select(a=>a.ToString()).ToArray());}catch{return "Indisponível";}}
+  bool ImportKey(){
+   using(var dlg=new OpenFileDialog{Title="Importar chave LabComandos",Filter="Chave LabComandos (*.labkey)|*.labkey",CheckFileExists=true}){
+    if(dlg.ShowDialog()!=DialogResult.OK)return false;
+    try{var content=File.ReadAllText(dlg.FileName,new UTF8Encoding(false)).Trim();
+     if(content.Length<20 || content.IndexOf('\n')>=0 || content.IndexOf('\r')>=0 || content.Length>4096){MessageBox.Show("Arquivo de chave inválido.");return false;}
+     File.WriteAllText(keyPath,Protocol.DeriveClientKey(content),new UTF8Encoding(false));return true;
+    }catch(Exception ex){MessageBox.Show("Falha ao importar: "+ex.Message);return false;}
+   }
+  }
+  async Task Listen(){while(!stop.IsCancellationRequested){try{var c=await server.AcceptTcpClientAsync();ThreadPool.QueueUserWorkItem(state=>Handle((TcpClient)state),c);}catch{if(!stop.IsCancellationRequested)await Task.Delay(1000);}}}
+  void Handle(TcpClient c)
+  {
+   using(c)
+   {
+    try
+    {
+     c.ReceiveTimeout=30000;c.SendTimeout=30000;
+     using(var stream=c.GetStream())
+     {
+      string line=Protocol.ReadFrameLine(stream,1024*1024);
+      if(line==null)return;
+      Packet p=Protocol.Json.Deserialize<Packet>(line);
+      Response result;
+      AuthenticationResult authentication=Protocol.VerifyAuthentication(p,key);
+      if(authentication==AuthenticationResult.Invalid)result=Fail("Autenticação inválida");
+      else if(authentication==AuthenticationResult.ClockSkew)
+      {
+       // Nunca devolva informação de horário a uma assinatura/HMAC inválida.
+       long clientUtc=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+       long seconds=clientUtc>=p.Timestamp?clientUtc-p.Timestamp:p.Timestamp-clientUtc;
+       result=Fail("Diferença de horário entre Master e Cliente (aprox. "+seconds+
+        " segundos). Sincronize data, hora e fuso horário dos dois PCs pelo Windows.");
+       result.ErrorCode="CLOCK_SKEW";
+       result.ClientUtcSeconds=clientUtc;
+       result.ClockDifferenceSeconds=seconds;
+      }
+      else if(!used.TryAdd(p.Nonce,p.Timestamp))result=Fail("Comando repetido");
+      else
+      {
+       foreach(var pair in used)if(pair.Value<DateTimeOffset.UtcNow.ToUnixTimeSeconds()-120)
+       {long discard;used.TryRemove(pair.Key,out discard);}
+       if(p.Action=="clientupdate")
+       {
+        c.ReceiveTimeout=120000; c.SendTimeout=120000;
+        ReceiveClientUpdate(stream,p);
+        return;
+       }
+       if(p.Action=="upload")
+       {
+        ReceiveUpload(stream,p);
+        return;
+       }
+       if(p.Action=="cmd")c.ReceiveTimeout=30000;
+       if(p.Action=="copyshare"||p.Action=="uninstallprogram")c.ReceiveTimeout=180000;
+       result=Run(p);
+      }
+      result.Computer=Environment.MachineName;
+      result.ClientVersion=ClientDeployment.VersionString;
+      Protocol.WriteResponse(stream,result);
+     }
+    }
+    catch(Exception) { /* Cliente desconectado ou transferência interrompida. */ }
+   }
+  }
+  // Consulta a conta associada à sessão de desktop deste Cliente (inclusive quando
+  // o executável foi iniciado com credenciais administrativas diferentes).
+  // Em serviços na sessão 0 não existe um usuário interativo para relatar.
+  [DllImport("wtsapi32.dll",EntryPoint="WTSQuerySessionInformationW",CharSet=CharSet.Unicode,SetLastError=true)]
+  static extern bool WtsQuerySessionInformation(IntPtr server,int sessionId,int infoClass,out IntPtr buffer,out int bytes);
+  [DllImport("wtsapi32.dll")]
+  static extern void WTSFreeMemory(IntPtr buffer);
+  static string CurrentSessionUserName()
+  {
+   try
+   {
+    using(var process=Process.GetCurrentProcess())
+    {
+     int sessionId=process.SessionId;
+     if(sessionId==0)return ""; // Serviço/Session 0: usuário de desktop desconhecido.
+     IntPtr buffer=IntPtr.Zero;int bytes=0;
+     if(WtsQuerySessionInformation(IntPtr.Zero,sessionId,5,out buffer,out bytes)) // WTSUserName = 5
+     {
+      try
+      {
+       string name=buffer!=IntPtr.Zero&&bytes>0?Marshal.PtrToStringUni(buffer):"";
+       if(!string.IsNullOrWhiteSpace(name))return name.Trim();
+      }
+      finally{if(buffer!=IntPtr.Zero)WTSFreeMemory(buffer);}
+     }
+     // Fallback para instalações do Cliente executadas na sessão do próprio usuário.
+     return (Environment.UserName??"").Trim();
+    }
+   }
+   catch{return (Environment.UserName??"").Trim();}
+  }
+  static Response Fail(string msg){return new Response{Ok=false,Message=msg};}static Response Good(string msg){return new Response{Ok=true,Message=msg};}
+  Response Run(Packet p){try{switch(p.Action){case "cmd":return ExecuteCmd(p.Argument);case "hardware":return HardwareInventory();case "installedprograms":return ListInstalledPrograms();case "uninstallprogram":return UninstallRegisteredProgram(p.Argument);case "screen":return CaptureScreen();case "remoteinput":return RemoteInput(p.Argument);case "copyshare":return CopyShare(p.Argument);case "ping":return new Response{Ok=true,Message="Conectado: "+Environment.MachineName,UserName=CurrentSessionUserName(),UpdateStatus=ClientDeployment.LastUpdateStatus(),UpdaterVersion=ClientDeployment.UpdaterVersionString};case "browserchrome":return LaunchConfiguredChrome(p.Argument,false);case "browserurl":return LaunchConfiguredChrome(p.Argument,true);case "chrome":return LaunchChrome(null);case "url":Uri uri;if(!Uri.TryCreate(p.Argument,UriKind.Absolute,out uri)||(uri.Scheme!="https"&&uri.Scheme!="http"))return Fail("URL inválida");return LaunchChrome(uri.AbsoluteUri);case "program":string app=(p.Argument??"").ToLowerInvariant();if(app!="notepad.exe"&&app!="calc.exe"&&app!="mspaint.exe"&&app!="winword.exe"&&app!="excel.exe")return Fail("Programa não permitido");return Launch(app,"");case "closeapps":return CloseUserApps();case "shutdown":Process.Start(new ProcessStartInfo("shutdown.exe","/s /t 15"){UseShellExecute=false,CreateNoWindow=true});return Good("Desligamento em 15 segundos");case "restart":Process.Start(new ProcessStartInfo("shutdown.exe","/r /t 15"){UseShellExecute=false,CreateNoWindow=true});return Good("Reinicialização em 15 segundos");default:return Fail("Comando desconhecido");}}catch(Exception ex){return Fail(ex.Message);}}
+
+  // Entrada remota limitada a mouse/teclado, somente após autenticação HMAC do protocolo.
+  [DllImport("user32.dll", SetLastError=true)] static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
+  [DllImport("user32.dll", EntryPoint="keybd_event")] static extern void keybd_event(byte vk, ushort scan, uint flags, UIntPtr extraInfo);
+  const uint MOUSEEVENTF_LEFTDOWN=0x0002, MOUSEEVENTF_LEFTUP=0x0004,
+             MOUSEEVENTF_RIGHTDOWN=0x0008, MOUSEEVENTF_RIGHTUP=0x0010,
+             MOUSEEVENTF_MIDDLEDOWN=0x0020, MOUSEEVENTF_MIDDLEUP=0x0040,
+             MOUSEEVENTF_MOVE=0x0001, MOUSEEVENTF_WHEEL=0x0800;
+  const uint KEYEVENTF_KEYUP=0x0002, KEYEVENTF_UNICODE=0x0004;
+  sealed class RemoteInputCommand { public string Type {get;set;} public int X {get;set;} public int Y {get;set;} public string Button {get;set;} public int KeyCode {get;set;} public int[] Keys {get;set;} public bool Down {get;set;} public int Delta {get;set;} public string Text {get;set;} }
+  Response RemoteInput(string json)
+  {
+   try
+   {
+    if(string.IsNullOrWhiteSpace(json)||json.Length>2048)return Fail("Comando de controle inválido.");
+    var input=Protocol.Json.Deserialize<RemoteInputCommand>(json);
+    if(input==null)return Fail("Comando de controle inválido.");
+    if(input.Type=="mouse")
+    {
+     Rectangle bounds=Screen.PrimaryScreen==null?Rectangle.Empty:Screen.PrimaryScreen.Bounds;
+     if(bounds.Width<=0||bounds.Height<=0)return Fail("Nenhuma tela disponível.");
+     int x=Math.Max(0,Math.Min(bounds.Width-1,input.X));
+     int y=Math.Max(0,Math.Min(bounds.Height-1,input.Y));
+     if(!SetCursorPos(bounds.Left+x,bounds.Top+y))return Fail("Não foi possível mover o ponteiro.");
+     string button=(input.Button??"move").ToLowerInvariant();
+     if(button=="move")return Good("Ponteiro movido.");
+     uint down=button=="right"?MOUSEEVENTF_RIGHTDOWN:button=="middle"?MOUSEEVENTF_MIDDLEDOWN:MOUSEEVENTF_LEFTDOWN;
+     uint up=button=="right"?MOUSEEVENTF_RIGHTUP:button=="middle"?MOUSEEVENTF_MIDDLEUP:MOUSEEVENTF_LEFTUP;
+     mouse_event(input.Down?down:up,0,0,0,UIntPtr.Zero);
+     return Good(input.Down?"Botão pressionado.":"Botão liberado.");
+    }
+    if(input.Type=="wheel")
+    {
+     Rectangle bounds=Screen.PrimaryScreen==null?Rectangle.Empty:Screen.PrimaryScreen.Bounds;
+     if(bounds.Width<=0||bounds.Height<=0)return Fail("Nenhuma tela disponível.");
+     int x=Math.Max(0,Math.Min(bounds.Width-1,input.X));
+     int y=Math.Max(0,Math.Min(bounds.Height-1,input.Y));
+     if(!SetCursorPos(bounds.Left+x,bounds.Top+y))return Fail("Não foi possível posicionar o ponteiro para rolagem.");
+     mouse_event(MOUSEEVENTF_WHEEL,0,0,unchecked((uint)input.Delta),UIntPtr.Zero);
+     return Good("Roda do mouse enviada.");
+    }
+    if(input.Type=="key")
+    {
+     if(input.KeyCode<1||input.KeyCode>255)return Fail("Tecla inválida.");
+     keybd_event((byte)input.KeyCode,0,input.Down?0:KEYEVENTF_KEYUP,UIntPtr.Zero);
+     return Good("Tecla enviada.");
+    }
+    if(input.Type=="combo")
+    {
+     int[] keys=input.Keys??new int[0];
+     if(keys.Length<1||keys.Length>6||keys.Any(k=>k<1||k>255))return Fail("Atalho inválido.");
+     foreach(int k in keys)keybd_event((byte)k,0,0,UIntPtr.Zero);
+     for(int i=keys.Length-1;i>=0;i--)keybd_event((byte)keys[i],0,KEYEVENTF_KEYUP,UIntPtr.Zero);
+     return Good("Atalho enviado.");
+    }
+    if(input.Type=="text")
+    {
+     string value=input.Text??"";
+     if(value.Length>200)return Fail("Texto muito longo (máximo 200 caracteres por envio).");
+     foreach(char ch in value)
+     {
+      keybd_event(0,(ushort)ch,KEYEVENTF_UNICODE,UIntPtr.Zero);
+      keybd_event(0,(ushort)ch,KEYEVENTF_UNICODE|KEYEVENTF_KEYUP,UIntPtr.Zero);
+     }
+     return Good("Texto enviado.");
+    }
+    return Fail("Tipo de entrada não permitido.");
+   }
+   catch(Exception ex){return Fail("Falha no controle remoto: "+ex.Message);}
+  }
+
+  const uint DESKTOP_READOBJECTS=0x0001;
+  const int UOI_NAME=2;
+  [DllImport("user32.dll",SetLastError=true)] static extern IntPtr OpenInputDesktop(uint flags,bool inherit,uint desiredAccess);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool GetUserObjectInformation(IntPtr hObj,int index,StringBuilder info,uint length,out uint needed);
+  [DllImport("user32.dll",SetLastError=true)] static extern bool CloseDesktop(IntPtr hDesktop);
+
+  // Identifica o desktop de entrada sem tentar contornar ACLs ou trocar a estação segura.
+  // A detecção é apenas diagnóstica; a captura normal continua no desktop da sessão do Cliente.
+  static Tuple<string,string,bool> DetectInputDesktop()
+  {
+   IntPtr desktop=IntPtr.Zero;
+   try
+   {
+    desktop=OpenInputDesktop(0,false,DESKTOP_READOBJECTS);
+    if(desktop==IntPtr.Zero)return Tuple.Create("Indisponível","Não foi possível consultar o desktop de entrada (acesso negado ou desktop em transição).",false);
+    uint needed;var name=new StringBuilder(256);
+    if(!GetUserObjectInformation(desktop,UOI_NAME,name,(uint)(name.Capacity*2),out needed))
+     return Tuple.Create("Desconhecido","O Windows não forneceu o nome do desktop de entrada.",false);
+    string value=name.ToString();
+    if(string.Equals(value,"Winlogon",StringComparison.OrdinalIgnoreCase))
+     return Tuple.Create(value,"Área de Trabalho Segura detectada (UAC/tela de logon); solicitando captura privilegiada ao serviço.",true);
+    if(string.Equals(value,"Default",StringComparison.OrdinalIgnoreCase))
+     return Tuple.Create(value,"Área de trabalho normal.",false);
+    return Tuple.Create(value,"Desktop de entrada: "+value,false);
+   }
+   catch(Exception ex){return Tuple.Create("Indisponível","Falha ao consultar desktop: "+ex.Message,false);}
+   finally{if(desktop!=IntPtr.Zero)CloseDesktop(desktop);}
+  }
+
+  Response CaptureScreen()
+  {
+   var desktop=DetectInputDesktop();
+   try
+   {
+    // Captura somente a tela principal da sessão interativa em que o Cliente está executando.
+    Rectangle bounds=Screen.PrimaryScreen==null?Rectangle.Empty:Screen.PrimaryScreen.Bounds;
+    if(bounds.Width<=0||bounds.Height<=0)return new Response{Ok=false,Message="Nenhuma tela disponível nesta sessão.",DesktopName=desktop.Item1,DesktopStatus=desktop.Item2,SecureDesktopDetected=desktop.Item3,Computer=Environment.MachineName};
+    int maxWidth=1600;
+    double scale=Math.Min(1.0,(double)maxWidth/bounds.Width);
+    int width=Math.Max(1,(int)(bounds.Width*scale));
+    int height=Math.Max(1,(int)(bounds.Height*scale));
+    using(var original=new Bitmap(bounds.Width,bounds.Height))
+    {
+     using(var graphics=Graphics.FromImage(original))
+      graphics.CopyFromScreen(bounds.Left,bounds.Top,0,0,bounds.Size,CopyPixelOperation.SourceCopy);
+     using(var resized=new Bitmap(width,height))
+     {
+      using(var graphics=Graphics.FromImage(resized))
+      {
+       graphics.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+       graphics.DrawImage(original,0,0,width,height);
+      }
+      using(var memory=new MemoryStream())
+      {
+       ImageCodecInfo jpeg=ImageCodecInfo.GetImageEncoders().FirstOrDefault(c=>c.MimeType=="image/jpeg");
+       if(jpeg==null)return new Response{Ok=false,Message="Codificador JPEG não disponível.",DesktopName=desktop.Item1,DesktopStatus=desktop.Item2,SecureDesktopDetected=desktop.Item3,Computer=Environment.MachineName};
+       using(var parameters=new EncoderParameters(1))
+       {
+        parameters.Param[0]=new EncoderParameter(System.Drawing.Imaging.Encoder.Quality,85L);
+        resized.Save(memory,jpeg,parameters);
+       }
+       return new Response{Ok=true,Message=desktop.Item2,Computer=Environment.MachineName,
+        ScreenImageBase64=Convert.ToBase64String(memory.ToArray()),ScreenWidth=bounds.Width,ScreenHeight=bounds.Height,
+        DesktopName=desktop.Item1,DesktopStatus=desktop.Item2,SecureDesktopDetected=desktop.Item3};
+      }
+     }
+    }
+   }
+   catch(Exception ex){return new Response{Ok=false,Message="Não foi possível capturar a tela: "+ex.Message,DesktopName=desktop.Item1,DesktopStatus=desktop.Item2,SecureDesktopDetected=desktop.Item3};}
+  }
+
+  const string UninstallRegistryPath=@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+  Response ListInstalledPrograms()
+  {
+   var items=new System.Collections.Generic.List<InstalledProgram>();
+   foreach(var hive in new[]{RegistryHive.LocalMachine,RegistryHive.CurrentUser})
+   foreach(var view in new[]{RegistryView.Registry64,RegistryView.Registry32})
+   {
+    try
+    {
+     using(var baseKey=RegistryKey.OpenBaseKey(hive,view))
+     using(var uninstall=baseKey.OpenSubKey(UninstallRegistryPath,false))
+     {
+      if(uninstall==null)continue;
+      foreach(string subKeyName in uninstall.GetSubKeyNames())
+      {
+       try
+       {
+        using(var app=uninstall.OpenSubKey(subKeyName,false))
+        {
+         if(app==null)continue;
+         string name=Convert.ToString(app.GetValue("DisplayName"));
+         string uninstallString=Convert.ToString(app.GetValue("UninstallString"));
+         string quiet=Convert.ToString(app.GetValue("QuietUninstallString"));
+         if(string.IsNullOrWhiteSpace(name)||string.IsNullOrWhiteSpace(uninstallString))continue;
+         items.Add(new InstalledProgram{
+          DisplayName=name.Trim(),Version=(Convert.ToString(app.GetValue("DisplayVersion"))??"").Trim(),
+          Publisher=(Convert.ToString(app.GetValue("Publisher"))??"").Trim(),
+          Hive=hive==RegistryHive.LocalMachine?"LocalMachine":"CurrentUser",
+          View=view==RegistryView.Registry64?"Registry64":"Registry32",SubKey=subKeyName,
+          QuietAvailable=!string.IsNullOrWhiteSpace(quiet)});
+         if(items.Count>=1200)break;
+        }
+       }catch{}
+       if(items.Count>=1200)break;
+      }
+     }
+    }
+    catch(ArgumentException){} // Registry64 não existe em Windows de 32 bits.
+    catch(System.Security.SecurityException){}
+    catch(UnauthorizedAccessException){}
+    if(items.Count>=1200)break;
+   }
+   items=items.OrderBy(x=>x.DisplayName,StringComparer.CurrentCultureIgnoreCase).ToList();
+   return new Response{Ok=true,Message="Inventário coletado: "+items.Count+" entrada(s).",Data=Protocol.Json.Serialize(items)};
+  }
+  Response UninstallRegisteredProgram(string json)
+  {
+   try
+   {
+    if(string.IsNullOrWhiteSpace(json)||json.Length>4096)return Fail("Solicitação de desinstalação inválida.");
+    var request=Protocol.Json.Deserialize<UninstallProgramRequest>(json);
+    if(request==null||string.IsNullOrWhiteSpace(request.Hive)||string.IsNullOrWhiteSpace(request.View)||string.IsNullOrWhiteSpace(request.SubKey))return Fail("Identificação do programa incompleta.");
+    if(request.Hive!="LocalMachine"&&request.Hive!="CurrentUser")return Fail("Origem do registro inválida.");
+    if(request.View!="Registry32"&&request.View!="Registry64")return Fail("Visão do registro inválida.");
+    if(request.SubKey.Length>255||request.SubKey.Contains("\\")||request.SubKey.Contains("/")||request.SubKey.Contains(".."))return Fail("Chave de desinstalação inválida.");
+    RegistryHive hive=request.Hive=="LocalMachine"?RegistryHive.LocalMachine:RegistryHive.CurrentUser;
+    RegistryView view=request.View=="Registry64"?RegistryView.Registry64:RegistryView.Registry32;
+    string normal=null,quiet=null,name=null;
+    using(var baseKey=RegistryKey.OpenBaseKey(hive,view))
+    using(var uninstall=baseKey.OpenSubKey(UninstallRegistryPath,false))
+    using(var app=uninstall==null?null:uninstall.OpenSubKey(request.SubKey,false))
+    {
+     if(app==null)return Fail("O programa não está mais registrado neste computador.");
+     name=Convert.ToString(app.GetValue("DisplayName"));
+     normal=Convert.ToString(app.GetValue("UninstallString"));
+     quiet=Convert.ToString(app.GetValue("QuietUninstallString"));
+    }
+    bool hasQuietCommand=!string.IsNullOrWhiteSpace(quiet);
+    string command=hasQuietCommand?quiet:normal;
+    if(string.IsNullOrWhiteSpace(command))return Fail("O registro não contém um comando de desinstalação.");
+    string executable,args;ClientContext.SplitUninstallCommand(command,out executable,out args);
+    if(string.IsNullOrWhiteSpace(executable))return Fail("Não foi possível interpretar o desinstalador registrado.");
+    // Estratégias silenciosas genéricas e conservadoras: MSI, Inno Setup e comando silencioso
+    // explicitamente registrado pelo fabricante. Não injeta /S indiscriminadamente em qualquer EXE.
+    bool isQuiet=hasQuietCommand;
+    string strategy=hasQuietCommand?"QuietUninstallString do fabricante":"";
+    if(!hasQuietCommand && TryBuildSilentUninstall(executable,ref args,out strategy))isQuiet=true;
+    var psi=new ProcessStartInfo{FileName=Environment.ExpandEnvironmentVariables(executable),Arguments=Environment.ExpandEnvironmentVariables(args??""),UseShellExecute=true,WorkingDirectory=Environment.GetFolderPath(Environment.SpecialFolder.System),WindowStyle=ProcessWindowStyle.Normal};
+    Process process=Process.Start(psi);
+    if(process==null)return Fail("O Windows não iniciou o desinstalador.");
+    int pid=process.Id;
+    if(!isQuiet)
+    {
+     process.Dispose();
+     return Good("Desinstalador original aberto para "+(name??"programa")+" (PID "+pid+"). Conclua o assistente no computador remoto; esta mensagem confirma apenas a abertura, não a remoção.");
+    }
+    if(isQuiet)
+    {
+     bool exited=false;try{exited=process.WaitForExit(120000);}catch{}
+     if(exited)
+     {
+      int code=process.ExitCode;process.Dispose();
+      if(code==0)return Good("Desinstalação silenciosa concluída pelo método "+strategy+": "+name+" (código 0).");
+      if(code==3010||code==1641)return Good("Desinstalador terminou; reinicialização necessária para concluir: "+name+" (código "+code+"). Método: "+strategy+".");
+      return Fail("Desinstalador terminou com código "+code+": "+name+". Método: "+strategy+". Consulte o log do fabricante.");
+     }
+     process.Dispose();return Good("Desinstalador silencioso iniciado pelo método "+strategy+", mas excedeu 120 s de espera. Programa: "+name+" (PID "+pid+"). Verifique o estado no PC.");
+    }
+    return Fail("Não foi possível determinar o resultado da desinstalação de "+(name??"programa")+".");
+   }
+   catch(System.ComponentModel.Win32Exception ex){return Fail("Windows não permitiu iniciar o desinstalador. Pode ser necessária autorização administrativa/UAC: "+ex.Message);}
+   catch(Exception ex){return Fail("Falha ao desinstalar: "+ex.Message);}
+   // Retorno de segurança explícito fora do try/catch para compiladores C# antigos.
+   return Fail("A desinstalação terminou sem produzir um resultado.");
+  }
+  static bool TryBuildSilentUninstall(string executable,ref string arguments,out string strategy)
+  {
+   strategy="";
+   string exe=Path.GetFileNameWithoutExtension(Environment.ExpandEnvironmentVariables(executable??""));
+   string lower=(arguments??"").ToLowerInvariant();
+   // Windows Installer: converte /I ou /i em remoção /x e usa modo quieto.
+   if(string.Equals(exe,"msiexec",StringComparison.OrdinalIgnoreCase))
+   {
+    string a=arguments??"";
+    a=System.Text.RegularExpressions.Regex.Replace(a,@"(?i)(^|\s)/(i|package)(?=\s|\{|[0-9a-f])",m=>m.Groups[1].Value+"/x");
+    if(!HasSwitch(a,"/x")&&!HasSwitch(a,"/uninstall"))return false;
+    if(!HasSwitch(a,"/qn")&&!HasSwitch(a,"/quiet")&&!HasSwitch(a,"/q"))a+=" /qn";
+    if(!HasSwitch(a,"/norestart"))a+=" /norestart";
+    arguments=a.Trim();strategy="Windows Installer (MSI /qn)";return true;
+   }
+   // Inno Setup usa normalmente unins*.exe e documenta /VERYSILENT.
+   if(exe.StartsWith("unins",StringComparison.OrdinalIgnoreCase))
+   {
+    if(!HasSwitch(arguments,"/VERYSILENT"))arguments=(arguments+" /VERYSILENT").Trim();
+    if(!HasSwitch(arguments,"/SUPPRESSMSGBOXES"))arguments+=" /SUPPRESSMSGBOXES";
+    if(!HasSwitch(arguments,"/NORESTART"))arguments+=" /NORESTART";
+    if(!HasSwitch(arguments,"/SP-"))arguments+=" /SP-";
+    strategy="Inno Setup (/VERYSILENT)";return true;
+   }
+   return false;
+  }
+  static bool HasSwitch(string arguments,string value)
+  {
+   if(string.IsNullOrWhiteSpace(arguments))return false;
+   return arguments.Split(new[]{' ','\t'},StringSplitOptions.RemoveEmptyEntries).Any(x=>string.Equals(x,value,StringComparison.OrdinalIgnoreCase));
+  }
+  internal static void SplitUninstallCommand(string command,out string executable,out string arguments)
+  {
+   executable="";arguments="";command=(command??"").Trim();if(command.Length==0)return;
+   if(command[0]=='"')
+   {
+    int end=command.IndexOf('"',1);if(end<0)return;
+    executable=command.Substring(1,end-1).Trim();arguments=command.Substring(end+1).Trim();return;
+   }
+   int exeEnd=command.IndexOf(".exe",StringComparison.OrdinalIgnoreCase);
+   if(exeEnd>=0){exeEnd+=4;executable=command.Substring(0,exeEnd).Trim().Trim('"');arguments=command.Substring(exeEnd).Trim();return;}
+   int space=command.IndexOf(' ');if(space<0)executable=command;else{executable=command.Substring(0,space).Trim().Trim('"');arguments=command.Substring(space+1).Trim();}
+  }
+  Response CloseUserApps(){
+   // Fechamento gracioso de aplicativos comuns, sem encerrar processos de sistema ou o próprio Cliente.
+   var allowed=new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase){"chrome","msedge","firefox","notepad","calc","mspaint","winword","excel","powerpnt","wordpad","acrord32","Acrobat","soffice","soffice.bin"};
+   int requested=0,failed=0;
+   foreach(var proc in Process.GetProcesses()){
+    try{if(!allowed.Contains(proc.ProcessName)||proc.Id==Process.GetCurrentProcess().Id||proc.MainWindowHandle==IntPtr.Zero)continue;
+     if(proc.CloseMainWindow())requested++;else failed++;
+    }catch{failed++;}finally{proc.Dispose();}
+   }
+   return Good("Solicitado fechamento de "+requested+" janela(s) de aplicativos; "+failed+" falha(s). Aplicativos podem pedir para salvar documentos.");
+  }
+  Response LaunchConfiguredChrome(string json,bool requireUrl){
+   try{
+    var opt=Protocol.Json.Deserialize<BrowserRequest>(json??"");if(opt==null)return Fail("Opções do navegador inválidas.");
+    string target=opt.Url??"";Uri uri;
+    if(requireUrl){if(!Uri.TryCreate(target,UriKind.Absolute,out uri)||(uri.Scheme!="http"&&uri.Scheme!="https"))return Fail("URL inválida (use http ou https).");target=uri.AbsoluteUri;}
+    else target="";
+    string path=FindChrome();if(path==null)return Fail("Google Chrome não encontrado.");
+    var args=new System.Collections.Generic.List<string>();
+    if(opt.Incognito)args.Add("--incognito");
+    if(opt.NewWindow)args.Add("--new-window");
+    if(opt.Maximized)args.Add("--start-maximized");
+    if(opt.SeparateProfile){string profile=Path.Combine(Path.GetTempPath(),"ChromeTempProfile");args.Add("--no-first-run");args.Add("--no-default-browser-check");args.Add("--user-data-dir=\""+profile.Replace("\"","")+"\"");}
+    if(requireUrl)args.Add("\""+target.Replace("\"","")+"\"");
+    Process.Start(new ProcessStartInfo(path,string.Join(" ",args.ToArray())){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(path)});
+    return Good(requireUrl?"Site solicitado: "+target:"Chrome solicitado com opções do Master.");
+   }catch(Exception ex){return Fail("Falha ao abrir Chrome: "+ex.Message);}
+  }
+  Response LaunchChrome(string url){
+   try{
+    // O Cliente roda na sessão interativa do usuário (HKCU\Run).
+    // Perfil dedicado evita o seletor de perfis do Chrome habitual.
+    string chrome=FindChrome();
+    if(chrome==null)return Fail("Google Chrome não encontrado neste computador.");
+    string profile=Path.Combine(Path.GetTempPath(),"ChromeTempProfile");
+    string args="--incognito --new-window --start-maximized --no-first-run --no-default-browser-check --user-data-dir=\""+profile+"\"";
+    if(!string.IsNullOrEmpty(url))args+=" \""+url.Replace("\"","")+"\"";
+    Process.Start(new ProcessStartInfo(chrome,args){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(chrome)});
+    return Good(string.IsNullOrEmpty(url)?"Chrome anônimo solicitado.":"Site solicitado: "+url);
+   }catch(Exception ex){return Fail("Falha ao abrir Chrome: "+ex.Message);}
+  }
+  static string FindChrome(){
+   // A versão x86 do Cliente pode enxergar ProgramFiles como Program Files (x86).
+   // ProgramW6432 aponta para a pasta real de aplicativos 64 bits.
+   var paths=new System.Collections.Generic.List<string>();
+   string drive=Environment.GetEnvironmentVariable("SystemDrive")??"C:";
+   string native64=Environment.GetEnvironmentVariable("ProgramW6432");
+   if(!string.IsNullOrWhiteSpace(native64))paths.Add(Path.Combine(native64,@"Google\Chrome\Application\chrome.exe"));
+   paths.Add(Path.Combine(drive+@"\Program Files",@"Google\Chrome\Application\chrome.exe"));
+   paths.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),@"Google\Chrome\Application\chrome.exe"));
+   paths.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),@"Google\Chrome\Application\chrome.exe"));
+   paths.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"Google\Chrome\Application\chrome.exe"));
+   // Registro de instalação: localização efetiva do executável.
+   try{
+    foreach(var hive in new[]{Registry.CurrentUser,Registry.LocalMachine}){
+     foreach(var keyName in new[]{@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",@"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe"}){
+      using(var key=hive.OpenSubKey(keyName)){
+       var path=key==null?null:key.GetValue(null) as string;
+       if(!string.IsNullOrWhiteSpace(path))paths.Add(path.Trim().Trim('"'));
+      }
+     }
+    }
+   }catch(System.Security.SecurityException){}catch(UnauthorizedAccessException){}
+   foreach(string path in paths)if(!string.IsNullOrWhiteSpace(path)&&File.Exists(path))return path;
+   return null;
+  }
+  Response Launch(string file,string args){try{Process.Start(new ProcessStartInfo(file,args){UseShellExecute=true});return Good("Solicitação enviada: "+file);}catch(Exception ex){return Fail("Falha ao abrir "+file+": "+ex.Message);}}
+ }
+}

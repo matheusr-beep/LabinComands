@@ -1,0 +1,68 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+<PropertyGroup><Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration><Platform Condition=" '$(Platform)' == '' ">x86</Platform><OutputType>WinExe</OutputType><ApplicationIcon>Master.ico</ApplicationIcon><TargetFrameworkVersion>v4.8</TargetFrameworkVersion><AssemblyName>LabComandosMaster</AssemblyName><RootNamespace>LabComandos</RootNamespace><OutputPath>bin\$(Configuration)\</OutputPath><AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects></PropertyGroup>
+
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|x86' ">
+    <OutputPath>bin\Debug\</OutputPath>
+    <PlatformTarget>x86</PlatformTarget>
+    <DebugSymbols>true</DebugSymbols>
+    <DebugType>full</DebugType>
+    <Optimize>false</Optimize>
+    <DefineConstants>DEBUG;TRACE</DefineConstants>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
+    <OutputPath>bin\Debug\</OutputPath>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <DebugSymbols>true</DebugSymbols>
+    <DebugType>full</DebugType>
+    <Optimize>false</Optimize>
+    <DefineConstants>DEBUG;TRACE</DefineConstants>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|x86' ">
+    <OutputPath>bin\Release\</OutputPath>
+    <PlatformTarget>x86</PlatformTarget>
+    <DebugSymbols>false</DebugSymbols>
+    <DebugType>pdbonly</DebugType>
+    <Optimize>true</Optimize>
+    <DefineConstants>TRACE</DefineConstants>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
+    <OutputPath>bin\Release\</OutputPath>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <DebugSymbols>false</DebugSymbols>
+    <DebugType>pdbonly</DebugType>
+    <Optimize>true</Optimize>
+    <DefineConstants>TRACE</DefineConstants>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+<ItemGroup><Reference Include="System"/><Reference Include="System.Core"/><Reference Include="System.Drawing"/><Reference Include="System.Windows.Forms"/><Reference Include="System.Web.Extensions"/><Reference Include="System.Security"/></ItemGroup>
+<ItemGroup>
+    <Compile Include="..\Shared\MasterDiscovery.cs" />
+    <Compile Include="AssemblyInfo.cs" />
+    <Compile Include="ResponsiveUi.cs" />
+    <Compile Include="..\Master\Program.cs" />
+    <Compile Include="..\Master\PrintCenter.cs" />
+    <Compile Include="..\Shared\PrintProtocol.cs" />
+    <Compile Include="..\Shared\Protocol.cs" />
+    <Compile Include="..\Shared\TransferProtocol.cs" />
+    <Compile Include="..\Master\RemoteFeatures.cs" />
+    <Compile Include="..\Master\CmdShortcuts.cs" />
+    <Compile Include="..\Master\ClockDiagnostics.cs" />
+    <Compile Include="..\Master\MapEditor.cs" />
+    <Compile Include="..\Master\ClientUpdates.cs" />
+    <Compile Include="..\Master\UpdateKeyBackup.cs" />
+    <Compile Include="..\Shared\UpdateProtocol.cs" />
+</ItemGroup>
+<ItemGroup>
+    <EmbeddedResource Include="..\Installer\INSTALAR-LABCOMANDOS.cmd">
+      <LogicalName>LabComandos.Installer.INSTALAR-LABCOMANDOS.cmd</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\Installer\INSTALAR-LABCOMANDOS.ps1">
+      <LogicalName>LabComandos.Installer.INSTALAR-LABCOMANDOS.ps1</LogicalName>
+    </EmbeddedResource>
+</ItemGroup>
+<Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+</Project>

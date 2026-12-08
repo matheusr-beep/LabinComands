@@ -1,0 +1,26 @@
+﻿LabComandos v1.10.0 — Validação estática em 2026-10-23
+
+BASE: LabComandos-v1.9.9.1-Correcao-Compilacao.zip
+
+Novos fontes:
+- Master/MapEditor.cs (modelo, serialização, editor GDI+, eventos e inventário remoto)
+- Cliente/HardwareInventory.cs (inventário WMI somente leitura)
+
+Arquivos alterados:
+- Master/Program.cs (terceiro modo de visualização e navegação)
+- Master/Master.csproj (novo arquivo fonte)
+- Cliente/Program.cs (ação autenticada hardware)
+- Cliente/Cliente.csproj (WMI e novo arquivo fonte)
+- Shared/Protocol.cs (timeout de resposta hardware)
+
+Verificação automática:
+- Todos os arquivos .cs analisados por léxico de C# com chaves, colchetes,
+  parênteses e literais equilibrados.
+- XML dos .csproj analisado e todas as referências Compile verificadas.
+- Cliente/RemoteFeatures.cs, Master/RemoteFeatures.cs e
+  Shared/TransferProtocol.cs mantidos idênticos ao ZIP de origem.
+- ZIP gerado e testado quanto a corrupção dos arquivos.
+
+LIMITE: nenhum compilador Microsoft .NET Framework WinForms disponível no
+ambiente. Não foram executadas compilação, testes de interface gráfica ou
+rede com PCs Windows. Validar com Visual Studio em Windows antes de implantar.

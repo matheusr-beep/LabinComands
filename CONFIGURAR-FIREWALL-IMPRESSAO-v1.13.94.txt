@@ -1,0 +1,10 @@
+LABCOMANDOS 1.13.94 — FIREWALL DA CENTRAL DE IMPRESSÃO
+
+No computador Master, permita conexões TCP de entrada na porta 45983, somente para a rede local.
+Abra o PowerShell como Administrador e execute:
+
+New-NetFirewallRule -DisplayName "LabComandos Central de Impressao" -Direction Inbound -Protocol TCP -LocalPort 45983 -RemoteAddress LocalSubnet -Action Allow -Profile Domain,Private
+
+Se a rede estiver marcada como Pública, altere o perfil para Private antes de liberar a porta. Não libere a porta para redes públicas.
+
+A janela “Central de impressão” deve permanecer aberta no Master para receber solicitações nesta versão.
