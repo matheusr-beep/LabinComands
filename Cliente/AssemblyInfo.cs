@@ -1,6 +1,6 @@
 ﻿using System.Reflection;
-[assembly: AssemblyVersion("1.14.1.0")]
-[assembly: AssemblyFileVersion("1.14.1.0")]
+[assembly: AssemblyVersion("1.14.2.0")]
+[assembly: AssemblyFileVersion("1.14.2.0")]
 [assembly: AssemblyCompany("LabComandos")]
 [assembly: AssemblyProduct("LabComandos")]
 [assembly: AssemblyTitle("LabComandos Cliente")]
